@@ -12,12 +12,14 @@ class Client:
     def __init__(self, port):
         self.port = port
 
-    def request(self, method, path, body=None, *, status=200, error=None):
+    def request(self, method, path, body=None, *, status=200, error=None, headers=None):
         conn = HTTPConnection('127.0.0.1', self.port, timeout=8)
-        headers = {'Content-Type': 'application/json'} if body is not None else {}
+        request_headers = {'Content-Type': 'application/json'} if body is not None else {}
+        if headers:
+            request_headers.update(headers)
         encoded = json.dumps(body).encode('utf-8') if body is not None else None
         try:
-            conn.request(method, path, encoded, headers)
+            conn.request(method, path, encoded, request_headers)
             response = conn.getresponse()
             actual_status = response.status
             payload = json.loads(response.read())

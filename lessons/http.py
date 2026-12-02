@@ -1,4 +1,6 @@
 import argparse
+import hmac
+import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +10,8 @@ from urllib.parse import unquote, urlsplit
 
 from drafts.freeze import freeze_draft, get_frozen_draft, initialize_draft_store
 from drafts.render import join_blocks
+from handout import service as handout_service
+from handout.store import initialize_handout_store
 from lessons.handouts import list_handouts
 from lessons.materials import get_lesson_materials, initialize_materials
 from lessons.review_rounds import list_review_rounds
@@ -18,10 +22,15 @@ from listening.sessions import open_listen
 from listening.stop import stop_listen
 from release.issue import issue_draft
 from release.recall import recall_release
-from release.store import initialize_release_store
+from release.receipts import decode_receipt
+from release.store import get_release, initialize_release_store
 from takes.catalog import get_take, initialize_take_catalog
 from takes.intake import submit_take
 from takes.samples import SAMPLE_RATE
+
+
+STAFF_HEADER = 'X-Handout-Staff'
+STAFF_KEY_ENV = 'POINTWISE_HANDOUT_STAFF_KEY'
 
 
 @dataclass(frozen=True)
@@ -29,12 +38,18 @@ class StorePaths:
     materials: Path
     listening: Path
     releases: Path
+    handout: Path
 
 
 def initialize_stores(data_dir):
     root = Path(data_dir)
     root.mkdir(parents=True, exist_ok=True)
-    paths = StorePaths(root / 'materials.sqlite3', root / 'listening.sqlite3', root / 'releases.sqlite3')
+    paths = StorePaths(
+        root / 'materials.sqlite3',
+        root / 'listening.sqlite3',
+        root / 'releases.sqlite3',
+        root / 'handout.sqlite3',
+    )
     with connect_database(paths.materials) as db, transaction(db, write=True):
         initialize_lessons(db)
         initialize_take_catalog(db)
@@ -44,6 +59,8 @@ def initialize_stores(data_dir):
         initialize_listening_store(db)
     with connect_database(paths.releases) as db, transaction(db, write=True):
         initialize_release_store(db)
+    with connect_database(paths.handout) as db, transaction(db, write=True):
+        initialize_handout_store(db)
     return paths
 
 
@@ -53,7 +70,8 @@ def _open_stores(paths):
         materials = stack.enter_context(connect_database(paths.materials))
         listening = stack.enter_context(connect_database(paths.listening))
         releases = stack.enter_context(connect_database(paths.releases))
-        yield materials, listening, releases
+        handout = stack.enter_context(connect_database(paths.handout))
+        yield materials, listening, releases, handout
 
 
 def _lesson_view(materials, listening, releases, lesson_id):
@@ -77,7 +95,19 @@ def _required_fields(payload, *fields):
         raise BusinessError(400, 'invalid_fields', 'request requires exactly: ' + ', '.join(fields))
 
 
-def _post(path, payload, materials, listening, releases):
+def _require_staff(headers, staff_key=None):
+    configured = staff_key or os.environ.get(STAFF_KEY_ENV)
+    provided = headers.get(STAFF_HEADER) if headers is not None else None
+    if not configured or not isinstance(provided, str) or not hmac.compare_digest(provided, configured):
+        raise BusinessError(409, 'staff_unauthorized',
+                            'a valid ' + STAFF_HEADER + ' staff key is required')
+
+
+def _decoded_segment(value):
+    return unquote(value, errors='strict')
+
+
+def _post(path, payload, materials, listening, releases, handout, headers, staff_key=None):
     if path == '/lessons':
         _required_fields(payload, 'lesson_id', 'name')
         lesson = open_lesson(materials, **payload)
@@ -98,8 +128,40 @@ def _post(path, payload, materials, listening, releases):
         _required_fields(payload, 'listen_id')
         return stop_listen(listening, **payload).view()
     if path == '/releases':
-        _required_fields(payload, 'release_id', 'draft_id')
-        return asdict(issue_draft(materials, listening, releases, **payload))
+        if not isinstance(payload, dict) or not {'release_id', 'draft_id'} <= payload.keys():
+            raise BusinessError(400, 'invalid_fields',
+                                'request requires release_id and draft_id')
+        extra = payload.keys() - {'release_id', 'draft_id', 'controlled'}
+        if extra:
+            raise BusinessError(400, 'invalid_fields', 'unexpected fields: ' + ', '.join(sorted(extra)))
+        controlled = payload.get('controlled', False)
+        if type(controlled) is not bool:
+            raise BusinessError(400, 'invalid_field', 'controlled must be a boolean')
+        if controlled:
+            _require_staff(headers, staff_key)
+        return asdict(issue_draft(
+            materials, listening, releases,
+            payload['release_id'], payload['draft_id'], controlled,
+        ))
+    if path == '/handout-pickups':
+        return handout_service.pickup(handout, releases, payload)
+    if path == '/handout-batches':
+        _require_staff(headers, staff_key)
+        return handout_service.create_batch(handout, releases, payload)
+
+    parts = path.split('/')
+    if len(parts) == 4 and parts[1] == 'handout-batches' and parts[2]:
+        batch_id = _decoded_segment(parts[2])
+        action = parts[3]
+        _require_staff(headers, staff_key)
+        if action == 'load':
+            return handout_service.load_batch(handout, batch_id, payload)
+        if action == 'replace':
+            return handout_service.replace_batch(handout, releases, batch_id, payload)
+        if action == 'switch':
+            return handout_service.switch_batch(handout, batch_id, payload)
+        if action == 'confirm':
+            return handout_service.confirm_batch(handout, releases, batch_id, payload)
     raise BusinessError(404, 'unknown_route', 'route was not found')
 
 
@@ -109,8 +171,22 @@ def _number_from_path(value):
     return int(value)
 
 
-def _get(path, materials, listening, releases):
+def _get(path, materials, listening, releases, handout, headers, staff_key=None):
     parts = path.split('/')
+    if len(parts) == 4 and parts[1] == 'staff' and parts[2] == 'releases' and parts[3]:
+        _require_staff(headers, staff_key)
+        release_id = _decoded_segment(parts[3])
+        record = get_release(releases, release_id)
+        if record is None:
+            raise BusinessError(404, 'no_release', 'no signed release has this number')
+        view = asdict(decode_receipt(record.payload))
+        view['controlled'] = bool(record.controlled)
+        return view
+    if len(parts) == 3 and parts[1] == 'handout-batches' and parts[2]:
+        _require_staff(headers, staff_key)
+        batch_id = _decoded_segment(parts[2])
+        return handout_service.get_batch_view(handout, batch_id)
+
     if len(parts) != 3 or not parts[2]:
         raise BusinessError(404, 'unknown_route', 'route was not found')
     resource, number = parts[1], unquote(parts[2], errors='strict')
@@ -126,7 +202,7 @@ def _get(path, materials, listening, releases):
     raise BusinessError(404, 'unknown_route', 'route was not found')
 
 
-def make_handler(data_dir):
+def make_handler(data_dir, staff_key=None):
     paths = initialize_stores(data_dir)
 
     class ClassroomHandler(BaseHTTPRequestHandler):
@@ -161,7 +237,17 @@ def make_handler(data_dir):
                     raise BusinessError(400, 'invalid_path', 'request path is invalid') from error
                 payload = self._read_object() if write else None
                 with _open_stores(paths) as stores:
-                    result = _post(path, payload, *stores) if write else _get(path, *stores)
+                    if write:
+                        result = _post(
+                            path, payload, *stores, self.headers, staff_key,
+                        )
+                    else:
+                        result = _get(
+                            path, *stores, self.headers, staff_key,
+                        )
+            except handout_service.HandoutWaiting as waiting:
+                self._respond(202, waiting.payload)
+                return
             except UnicodeDecodeError:
                 self._respond(400, {'error': 'invalid_path', 'message': 'path is not valid UTF-8'})
             except BusinessError as error:
