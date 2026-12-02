@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "api",
+  "setup": [],
+  "start": ["python3", "-B", "handout_lab.py", "start", "--host", "${POINTWISE_HOST}", "--port", "${POINTWISE_PORT}", "--data-dir", "./classroom-data"],
+  "readiness_path": "/health",
+  "verify": ["python3", "-B", "check_project.py"],
+  "demo": ["python3", "-B", "-m", "tests.test_http_day"]
+}
